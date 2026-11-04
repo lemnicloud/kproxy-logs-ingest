@@ -15,7 +15,7 @@ Cell logs are a different path. The runner pushes those itself. This program onl
 - A torn frame at the end of the queue is truncated on startup. The source file still has that line, so it is read again.
 - A checksum failure in the middle of the queue stops the process. Skipping it could lose the rest of the segment.
 
-Nested fields (`request`, `headers`, `tls`, `resp_headers`) are not decoded. They are copied through as JSON. `_time` is added from `ts` without turning the timestamp into a float. The original `ts` stays.
+Nested fields other than the header maps are copied through as JSON. The top-level `msg` is replaced with `GET /path HTTP/2.0 200 14ms 27244B 182.253.127.171`, so VictoriaLogs `_msg` is the request instead of Caddy's constant `handled request`. The host is not included. The path is Caddy's `uri`, including the query string. Each name in `request.headers` and `resp_headers` is stored as one string. Repeated values of the same name are joined with a newline. `_time` is added from `ts` without turning the timestamp into a float. The original `ts` stays.
 
 ## Layout
 

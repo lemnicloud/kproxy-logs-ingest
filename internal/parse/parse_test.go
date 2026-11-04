@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const canonical = `{"level":"info","ts":1793772501.9160368,"logger":"http.log.access","msg":"handled request","request":{"remote_ip":"182.253.127.171","remote_port":"3280","client_ip":"182.253.127.171","proto":"HTTP/2.0","method":"GET","host":"angelsteam--lemniskett.in.angelcloud.lemniskett.moe","uri":"/","headers":{"Cookie":["REDACTED"],"User-Agent":["Mozilla/5.0"]},"tls":{"resumed":false,"version":772,"cipher_suite":4865,"proto":"h2","server_name":"my-app--angel.in.angelcloud.lemniskett.moe","ech":false}},"bytes_read":0,"user_id":"","duration":0.014024068,"size":27244,"status":200,"resp_headers":{"Content-Type":["text/html; charset=utf-8"]},"service_name":"angelsteam","service_id":"61ii7f54r7o9boj","namespace_id":"a9fzialanx32akt","logs_account_id":"2"}`
+const canonical = `{"level":"info","ts":1793772501.9160368,"logger":"http.log.access","msg":"handled request","request":{"remote_ip":"182.253.127.171","remote_port":"3280","client_ip":"182.253.127.171","proto":"HTTP/2.0","method":"GET","host":"angelsteam--lemniskett.in.angelcloud.lemniskett.moe","uri":"/","headers":{"Cookie":["REDACTED"],"User-Agent":["Mozilla/5.0"],"Accept":["text/html","application/xhtml+xml"],"msg":["handled request"]},"tls":{"resumed":false,"version":772,"cipher_suite":4865,"proto":"h2","server_name":"my-app--angel.in.angelcloud.lemniskett.moe","ech":false}},"bytes_read":0,"user_id":"","duration":0.014024068,"size":27244,"status":200,"resp_headers":{"Content-Type":["text/html; charset=utf-8"]},"service_name":"angelsteam","service_id":"61ii7f54r7o9boj","namespace_id":"a9fzialanx32akt","logs_account_id":"2"}`
 
 func TestCanonicalPreservesFields(t *testing.T) {
 	rec, err := Prepare([]byte(canonical))
@@ -17,10 +17,31 @@ func TestCanonicalPreservesFields(t *testing.T) {
 		t.Fatalf("account %d", rec.Account)
 	}
 	body := string(rec.Body)
-	for _, field := range []string{`"level":"info"`, `"logger":"http.log.access"`, `"msg":"handled request"`, `"Cookie":["REDACTED"]`, `"service_name":"angelsteam"`, `"service_id":"61ii7f54r7o9boj"`, `"namespace_id":"a9fzialanx32akt"`, `"logs_account_id":"2"`, `"status":200`, `"ts":1793772501.9160368`} {
+	for _, field := range []string{
+		`"level":"info"`,
+		`"logger":"http.log.access"`,
+		`"msg":"GET / HTTP/2.0 200 14ms 27244B 182.253.127.171"`,
+		`"Cookie":"REDACTED"`,
+		`"User-Agent":"Mozilla/5.0"`,
+		`"Accept":"text/html\napplication/xhtml+xml"`,
+		`"Content-Type":"text/html; charset=utf-8"`,
+		`"service_name":"angelsteam"`,
+		`"service_id":"61ii7f54r7o9boj"`,
+		`"namespace_id":"a9fzialanx32akt"`,
+		`"logs_account_id":"2"`,
+		`"status":200`,
+		`"ts":1793772501.9160368`,
+		`"cipher_suite":4865`,
+	} {
 		if !strings.Contains(body, field) {
 			t.Fatalf("missing %s in %s", field, body)
 		}
+	}
+	if strings.Contains(body, `"Cookie":["REDACTED"]`) || strings.Contains(body, `"Content-Type":["text/html; charset=utf-8"]`) {
+		t.Fatalf("header still an array: %s", body)
+	}
+	if strings.Count(body, `"msg":"handled request"`) != 1 {
+		t.Fatalf("nested msg changed: %s", body)
 	}
 	if !strings.Contains(body, `"_time":"2026-11-04T06:08:21.9160368Z"`) {
 		t.Fatalf("time field: %s", body[len(body)-80:])
