@@ -1,0 +1,151 @@
+- hosts: localhost
+  connection: local
+  become: true
+  vars:
+    acv_root: /data/srv/apps/angelcloud-caddy-vlogs.service
+    acv_bin: "{{ acv_root }}/bin/caddy-vlogs"   # built elsewhere: GOOS=freebsd go build
+    acv_config: "{{ acv_root }}/conf/caddy-vlogs.yaml"
+    acv_data: "{{ acv_root }}/data"
+    acv_log_dir: /data/log/angelcloud
+    acv_access_log: "{{ acv_log_dir }}/caddy-access.log"
+    # Same host as Caddy. VictoriaLogs listens here unless logs.victorialogs_url says otherwise.
+    acv_victorialogs_url: "http://127.0.0.1:9428"
+
+  # Tails caddy-access.log and posts each line to that record's VictoriaLogs tenant.
+  # Copy the binary to bin/, then run this playbook. The config is rewritten from the
+  # variables above. A new binary or a new config restarts the service.
+  tasks:
+    - name: Create dirs
+      ansible.builtin.file:
+        state: directory
+        path: "{{ item.path }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ acv_root }}/bin", mode: "0755" }
+        - { path: "{{ acv_root }}/conf", mode: "0755" }
+        - { path: "{{ acv_data }}", mode: "0700" }
+        - { path: "{{ acv_log_dir }}", mode: "0755" }
+
+    - name: Check binary
+      ansible.builtin.stat:
+        path: "{{ acv_bin }}"
+        checksum_algorithm: sha256
+      register: acv_bin_stat
+
+    - name: Stop until the binary is in place
+      ansible.builtin.fail:
+        msg: "Copy caddy-vlogs (built for this host: GOOS=freebsd) to {{ acv_bin }}, then run this playbook again."
+      when: not acv_bin_stat.stat.exists
+
+    - name: Make binary executable
+      ansible.builtin.file:
+        path: "{{ acv_bin }}"
+        mode: "0755"
+
+    - name: Record deployed binary
+      ansible.builtin.copy:
+        dest: "{{ acv_bin }}.deployed"
+        content: "{{ acv_bin_stat.stat.checksum }}\n"
+        mode: "0644"
+      notify: Restart angelcloud_caddy_vlogs
+
+    - name: Write config
+      ansible.builtin.copy:
+        dest: "{{ acv_config }}"
+        mode: "0644"
+        content: |
+          source:
+            path: {{ acv_access_log }}
+            start_at: end
+            max_line_size: 1MiB
+            poll_interval: 200ms
+          victorialogs:
+            url: {{ acv_victorialogs_url }}
+            project_id: 0
+            timeout: 10s
+            compression: gzip
+            msg_field: msg
+            stream_fields:
+              - service_name
+              - service_id
+              - namespace_id
+          batch:
+            max_records: 500
+            max_bytes: 256KiB
+            flush_interval: 2s
+            workers: 4
+          storage:
+            path: {{ acv_data }}
+            max_size: 1GiB
+            quarantine_max: 64MiB
+            shutdown_timeout: 10s
+          logging:
+            level: info
+            format: json
+          metrics:
+            listen: ""
+      notify: Restart angelcloud_caddy_vlogs
+
+    - name: Install rc script
+      ansible.builtin.copy:
+        dest: /usr/local/etc/rc.d/angelcloud_caddy_vlogs
+        mode: "0755"
+        content: |
+          #!/bin/sh
+
+          # PROVIDE: angelcloud_caddy_vlogs
+          # REQUIRE: LOGIN DAEMON NETWORKING angelcloud_caddy
+          # KEYWORD: shutdown
+
+          # Managed by Ansible.
+          #
+          # Optional rc.conf settings:
+          # angelcloud_caddy_vlogs_bin (path):      ({{ acv_bin }})
+          # angelcloud_caddy_vlogs_config (path):   ({{ acv_config }})
+          # angelcloud_caddy_vlogs_logfile (path):  ({{ acv_log_dir }}/caddy-vlogs.log)
+
+          . /etc/rc.subr
+
+          name=angelcloud_caddy_vlogs
+          rcvar=angelcloud_caddy_vlogs_enable
+          desc="angelcloud edge access log collector"
+
+          load_rc_config $name
+
+          : ${angelcloud_caddy_vlogs_enable:=NO}
+          : ${angelcloud_caddy_vlogs_bin:="{{ acv_bin }}"}
+          : ${angelcloud_caddy_vlogs_config:="{{ acv_config }}"}
+          : ${angelcloud_caddy_vlogs_logfile:="{{ acv_log_dir }}/caddy-vlogs.log"}
+
+          pidfile="/var/run/${name}.pid"
+          procname="/usr/sbin/daemon"
+          command="/usr/sbin/daemon"
+          command_args="-f -r -R 5 -P ${pidfile} -o ${angelcloud_caddy_vlogs_logfile} -- ${angelcloud_caddy_vlogs_bin} -config ${angelcloud_caddy_vlogs_config}"
+
+          required_files="${angelcloud_caddy_vlogs_bin} ${angelcloud_caddy_vlogs_config}"
+          start_precmd="angelcloud_caddy_vlogs_precmd"
+
+          angelcloud_caddy_vlogs_precmd()
+          {
+              /usr/bin/install -d -m 700 "{{ acv_data }}"
+          }
+
+          run_rc_command "$1"
+      notify: Restart angelcloud_caddy_vlogs
+
+    # Restart for changed files now, before the start below: otherwise a first run starts the
+    # service and then restarts it at the end, cutting off whatever it began in between.
+    - name: Apply pending restarts
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start angelcloud_caddy_vlogs
+      ansible.builtin.service:
+        state: started
+        name: angelcloud_caddy_vlogs
+        enabled: true
+
+  handlers:
+    - name: Restart angelcloud_caddy_vlogs
+      ansible.builtin.service:
+        name: angelcloud_caddy_vlogs
+        state: restarted

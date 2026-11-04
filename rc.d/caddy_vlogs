@@ -1,0 +1,28 @@
+#!/bin/sh
+
+# PROVIDE: caddy_vlogs
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+#
+# Tails the Caddy access log and delivers each line to VictoriaLogs.
+#
+# caddy_vlogs_enable="YES"
+# caddy_vlogs_config="/usr/local/etc/caddy-vlogs.yaml"
+# caddy_vlogs_user="root"
+
+. /etc/rc.subr
+
+name=caddy_vlogs
+rcvar=caddy_vlogs_enable
+load_rc_config $name
+
+: ${caddy_vlogs_enable:="NO"}
+: ${caddy_vlogs_config:="/usr/local/etc/caddy-vlogs.yaml"}
+: ${caddy_vlogs_user:="root"}
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -u ${caddy_vlogs_user} -o /data/log/angelcloud/caddy-vlogs.log /usr/local/bin/caddy-vlogs -config ${caddy_vlogs_config}"
+required_files="${caddy_vlogs_config}"
+
+run_rc_command "$1"

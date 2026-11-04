@@ -1,0 +1,35 @@
+source:
+  path: /data/log/angelcloud/caddy-access.log
+  start_at: end
+  max_line_size: 1MiB
+  poll_interval: 200ms
+
+victorialogs:
+  url: http://127.0.0.1:9428
+  project_id: 0
+  timeout: 10s
+  compression: gzip
+  msg_field: msg
+  stream_fields:
+    - service_name
+    - service_id
+    - namespace_id
+
+batch:
+  max_records: 500
+  max_bytes: 256KiB
+  flush_interval: 2s
+  workers: 4
+
+storage:
+  path: /var/db/caddy-vlogs
+  max_size: 1GiB
+  quarantine_max: 64MiB
+  shutdown_timeout: 10s
+
+logging:
+  level: info
+  format: json
+
+metrics:
+  listen: ""
