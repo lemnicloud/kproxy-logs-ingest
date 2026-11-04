@@ -69,6 +69,7 @@
               - service_name
               - service_id
               - namespace_id
+              - source
           batch:
             max_records: 500
             max_bytes: 256KiB

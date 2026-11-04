@@ -60,6 +60,7 @@ func Prepare(line []byte) (Record, error) {
 	if msg, ok := accessSummary(line); ok {
 		body = setTopLevelString(body, "msg", msg)
 	}
+	body = setTopLevelString(body, "source", "http")
 	return Record{Account: account, Body: body}, nil
 }
 

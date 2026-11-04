@@ -29,6 +29,7 @@ func TestCanonicalPreservesFields(t *testing.T) {
 		`"service_id":"61ii7f54r7o9boj"`,
 		`"namespace_id":"a9fzialanx32akt"`,
 		`"logs_account_id":"2"`,
+		`"source":"http"`,
 		`"status":200`,
 		`"ts":1793772501.9160368`,
 		`"cipher_suite":4865`,

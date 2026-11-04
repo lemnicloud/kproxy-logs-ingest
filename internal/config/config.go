@@ -175,7 +175,7 @@ func (c *Config) applyDefaults() {
 		c.VictoriaLogs.MsgField = "msg"
 	}
 	if len(c.VictoriaLogs.StreamFields) == 0 {
-		c.VictoriaLogs.StreamFields = []string{"service_name", "service_id", "namespace_id"}
+		c.VictoriaLogs.StreamFields = []string{"service_name", "service_id", "namespace_id", "source"}
 	}
 	if c.Batch.MaxRecords == 0 {
 		c.Batch.MaxRecords = 500

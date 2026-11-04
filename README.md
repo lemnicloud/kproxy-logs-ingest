@@ -78,14 +78,14 @@ See `config.example.yaml`. Defaults match that file when a key is omitted. `sour
 
 `victorialogs.compression` is `gzip` or `none`. `auth_headers` is an optional map of extra request headers. `ca_file` is an optional PEM bundle. The URL must not contain a username or password.
 
-Stream fields default to `service_name`, `service_id`, and `namespace_id`. Do not put the URI, the client IP, or a request id there.
+Stream fields default to `service_name`, `service_id`, `namespace_id`, and `source`. `source` is `http` on every line. Cell logs from the runner use `source` `app`. Do not put the URI, the client IP, or a request id there.
 
 ## VictoriaLogs
 
 The request is:
 
 ```http
-POST /insert/jsonline?_time_field=_time&_msg_field=msg&_stream_fields=service_name,service_id,namespace_id
+POST /insert/jsonline?_time_field=_time&_msg_field=msg&_stream_fields=service_name,service_id,namespace_id,source
 AccountID: <logs_account_id>
 ProjectID: 0
 Content-Type: application/stream+json

@@ -43,6 +43,12 @@ func TestEndToEndTenants(t *testing.T) {
 			if id != account {
 				t.Errorf("batch AccountID %s contains logs_account_id %s", account, id)
 			}
+			if obj["source"] != "http" {
+				t.Errorf("source %v", obj["source"])
+			}
+			if !strings.Contains(r.URL.Query().Get("_stream_fields"), "source") {
+				t.Errorf("stream fields %s", r.URL.Query().Get("_stream_fields"))
+			}
 			got[account]++
 		}
 		w.WriteHeader(http.StatusNoContent)
