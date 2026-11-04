@@ -71,14 +71,20 @@ type accessFields struct {
 		Proto    string `json:"proto"`
 		ClientIP string `json:"client_ip"`
 		RemoteIP string `json:"remote_ip"`
+		Headers  struct {
+			Referer   string `json:"Referer"`
+			UserAgent string `json:"User-Agent"`
+		} `json:"headers"`
 	} `json:"request"`
+	UserID   string          `json:"user_id"`
 	Status   json.RawMessage `json:"status"`
 	Duration json.RawMessage `json:"duration"`
 	Size     json.RawMessage `json:"size"`
 }
 
-// accessSummary builds "GET /api/health HTTP/2.0 200 14ms 27244B 182.253.127.171".
-// The host is left out. The path is Caddy's uri, which includes the query string.
+// accessSummary builds an Apache combined line, plus the duration at the end.
+// Time stays in _time. The host is left out. The path is Caddy's uri, query included.
+// 127.0.0.1 - - "GET /api/health HTTP/1.1" 200 2326 "https://example/" "Mozilla/5.0" 14ms
 func accessSummary(line []byte) (string, bool) {
 	var a accessFields
 	if err := json.Unmarshal(line, &a); err != nil {
@@ -88,30 +94,40 @@ func accessSummary(line []byte) (string, bool) {
 	if client == "" {
 		client = a.Request.RemoteIP
 	}
-	size := formatBytes(a.Size)
-	if a.Request.Method == "" && a.Request.URI == "" && rawNumber(a.Status) == "" && size == "" && client == "" {
+	request := strings.TrimSpace(a.Request.Method + " " + a.Request.URI + " " + a.Request.Proto)
+	status := rawNumber(a.Status)
+	size := apacheBytes(a.Size)
+	dur := formatDuration(a.Duration)
+	if client == "" && strings.TrimSpace(request) == "" && status == "" && dur == "" && a.Request.Headers.Referer == "" && a.Request.Headers.UserAgent == "" {
 		return "", false
 	}
 	var b strings.Builder
-	writePart(&b, a.Request.Method)
-	writePart(&b, a.Request.URI)
-	writePart(&b, a.Request.Proto)
-	writePart(&b, rawNumber(a.Status))
-	writePart(&b, formatDuration(a.Duration))
+	writePart(&b, dash(client))
+	writePart(&b, "-")
+	writePart(&b, dash(a.UserID))
+	writePart(&b, strconv.Quote(dash(strings.TrimSpace(request))))
+	writePart(&b, dash(status))
 	writePart(&b, size)
-	writePart(&b, client)
+	writePart(&b, strconv.Quote(dash(a.Request.Headers.Referer)))
+	writePart(&b, strconv.Quote(dash(a.Request.Headers.UserAgent)))
+	writePart(&b, dur)
 	return b.String(), b.Len() > 0
 }
 
-func formatBytes(raw json.RawMessage) string {
-	s := rawNumber(raw)
+func dash(s string) string {
 	if s == "" {
-		return ""
+		return "-"
 	}
-	if strings.ContainsAny(s, ".eE") {
-		return ""
+	return s
+}
+
+// apacheBytes is Apache's %b: the response size, or "-" when it is zero or missing.
+func apacheBytes(raw json.RawMessage) string {
+	s := rawNumber(raw)
+	if s == "" || s == "0" || strings.ContainsAny(s, ".eE") {
+		return "-"
 	}
-	return s + "B"
+	return s
 }
 
 // flattenHeaderMaps turns Caddy's header arrays into one string per name.
