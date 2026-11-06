@@ -9,7 +9,7 @@ Cell logs are a different path. The runner pushes those itself. This program onl
 - Each HTTP request goes to one tenant. The `AccountID` header is the integer in the top-level `logs_account_id` string. `ProjectID` comes from the config and defaults to 0.
 - `"0"` is tenant 0. That is the edge's own traffic (the console, unknown hosts). It is not a fallback for bad records.
 - A record with a missing, empty, numeric, fractional, or non-canonical `logs_account_id` is not sent. It is appended to `quarantine.log` and the file checkpoint moves past it. If that file is full, the collector stops moving forward.
-- A line is accepted only after it has been written to the local queue and that write has been `fsync`ed. The source checkpoint moves only after that.
+- A line is delivered only after it has been written to the local queue and that write has been `fsync`ed. The source checkpoint moves only after that. Lines are synced in groups, at most 1,000 lines or 200 ms at a time.
 - Delivery is at least once. A timeout after VictoriaLogs has already stored the batch is retried, so a line can appear twice.
 - The queue does not drop records when it is full. Reading pauses until space frees up.
 - A torn frame at the end of the queue is truncated on startup. The source file still has that line, so it is read again.
@@ -109,7 +109,7 @@ This matches the current VictoriaLogs JSON-line API and the `AccountID` / `Proje
 
 Caddy on this platform writes with `roll: false`. Rotation, if you add it, is external (newsyslog). Prefer rename-and-create. copytruncate can duplicate lines.
 
-The queue is `fsync`ed on every accepted record, then the checkpoint file is written, `fsync`ed, and renamed. That favors not losing a line over maximum throughput. A crash during the append can leave a short frame at the end of a segment. It is truncated. The checkpoint does not include that line.
+The queue is `fsync`ed once per group of lines, then the checkpoint file is written, `fsync`ed, and renamed. A crash can leave a short frame at the end of a segment. It is truncated. The checkpoint doesn't include lines from an unfinished group, so they are read again from the source, and a line that reached the queue can be sent twice.
 
 ## Tuning
 

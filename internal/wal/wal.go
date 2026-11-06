@@ -62,13 +62,12 @@ type segment struct {
 
 // Log is the on-disk queue.
 type Log struct {
-	mu       sync.Mutex
-	dir      string
-	max      int64
-	used     int64
-	active   *segment
-	segs     map[uint64]*segment
-	inflight int
+	mu     sync.Mutex
+	dir    string
+	max    int64
+	used   int64
+	active *segment
+	segs   map[uint64]*segment
 }
 
 type ackState struct {
@@ -146,8 +145,8 @@ func (l *Log) Close() error {
 	return err
 }
 
-// Append fsyncs one record and returns its position. The body is the JSON
-// object without a trailing newline.
+// Append writes one record and returns its position. It isn't durable until
+// Sync. The body is the JSON object without a trailing newline.
 func (l *Log) Append(account uint32, body []byte) (Record, error) {
 	payload := make([]byte, 4+len(body))
 	binary.LittleEndian.PutUint32(payload[:4], account)
@@ -168,12 +167,17 @@ func (l *Log) Append(account uint32, body []byte) (Record, error) {
 	if err := writeFrame(l.active.file, off, payload); err != nil {
 		return Record{}, err
 	}
-	if err := l.active.file.Sync(); err != nil {
-		return Record{}, err
-	}
 	l.active.size += int64(frame)
 	l.used += int64(frame)
 	return Record{Pos: Pos{Seg: l.active.id, Off: off}, Account: account, Body: append([]byte(nil), body...), Frame: frame}, nil
+}
+
+// Sync makes every appended record durable. Syncing a group of records at once
+// is what lets the queue keep up with a busy edge.
+func (l *Log) Sync() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.active.file.Sync()
 }
 
 // Replay returns every record that has not been acknowledged.
@@ -200,23 +204,30 @@ func (l *Log) Replay() ([]Record, error) {
 // MarkDelivered records that the frame at pos, of the given size, is stored
 // in VictoriaLogs. The contiguous prefix of each segment is then discarded.
 func (l *Log) MarkDelivered(pos Pos, frame int) error {
+	return l.MarkDeliveredBatch([]Pos{pos}, []int{frame})
+}
+
+// MarkDeliveredBatch is MarkDelivered for one batch, recording them all in one write.
+func (l *Log) MarkDeliveredBatch(positions []Pos, frames []int) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	seg := l.segs[pos.Seg]
-	if seg == nil {
-		return fmt.Errorf("unknown segment %d", pos.Seg)
-	}
-	if pos.Off < seg.ack {
-		return nil
-	}
-	seg.done[pos.Off] = frame
-	for {
-		size, ok := seg.done[seg.ack]
-		if !ok {
-			break
+	for i, pos := range positions {
+		seg := l.segs[pos.Seg]
+		if seg == nil {
+			return fmt.Errorf("unknown segment %d", pos.Seg)
 		}
-		delete(seg.done, seg.ack)
-		seg.ack += int64(size)
+		if pos.Off < seg.ack {
+			continue
+		}
+		seg.done[pos.Off] = frames[i]
+		for {
+			size, ok := seg.done[seg.ack]
+			if !ok {
+				break
+			}
+			delete(seg.done, seg.ack)
+			seg.ack += int64(size)
+		}
 	}
 	if err := l.writeAckLocked(); err != nil {
 		return err
@@ -234,6 +245,10 @@ func (l *Log) Used() int64 {
 func (l *Log) rotateLocked() error {
 	var next uint64 = 1
 	if l.active != nil {
+		// Sync only reaches the active segment.
+		if err := l.active.file.Sync(); err != nil {
+			return err
+		}
 		next = l.active.id + 1
 	}
 	path := filepath.Join(l.dir, fmt.Sprintf("%016x.seg", next))

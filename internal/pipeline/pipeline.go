@@ -22,6 +22,14 @@ import (
 	"angelcloud/log-ingest/internal/wal"
 )
 
+// commitEvery and commitRecords bound how long and how many records wait for a group commit.
+// The queue syncs a group at once. A record is only delivered, and the checkpoint only moves
+// past it, once it's durable. A crash re-reads the uncommitted lines from the source.
+const (
+	commitEvery   = 200 * time.Millisecond
+	commitRecords = 1000
+)
+
 // Pipeline is the running collector.
 type Pipeline struct {
 	cfg     config.Config
@@ -33,6 +41,11 @@ type Pipeline struct {
 	store   *fileStore
 	quarant *os.File
 	ctx     context.Context
+
+	commitMu  sync.Mutex
+	uncommit  []wal.Record
+	commitPos tail.Position
+	dirty     bool
 }
 
 // New opens the queue and the VictoriaLogs client.
@@ -117,7 +130,10 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			}
 		}()
 	}
-	go p.group.Loop(ctx)
+	// The grouper outlives ctx so the last commit below can still hand it records.
+	groupCtx, stopGroup := context.WithCancel(context.Background())
+	defer stopGroup()
+	go p.group.Loop(groupCtx)
 
 	replay, err := p.queue.Replay()
 	if err != nil {
@@ -138,7 +154,31 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		Store:   p.store,
 		Handler: p,
 	}
+	committerDone := make(chan struct{})
+	committer, stopCommitter := context.WithCancel(context.Background())
+	defer stopCommitter()
+	go func() {
+		defer close(committerDone)
+		tick := time.NewTicker(commitEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-committer.Done():
+				return
+			case <-tick.C:
+				if err := p.commit(); err != nil {
+					p.log.Error("commit", "err", err.Error())
+				}
+			}
+		}
+	}()
 	err = follower.Run(ctx)
+	stopCommitter()
+	<-committerDone
+	if cerr := p.commit(); cerr != nil {
+		p.log.Error("commit", "err", cerr.Error())
+	}
+	stopGroup()
 	wg.Wait()
 	if errors.Is(err, context.Canceled) {
 		return nil
@@ -151,6 +191,10 @@ func (p *Pipeline) Accept(line []byte, pos tail.Position) error {
 	for {
 		err := p.acceptOnce(line, pos)
 		if !errors.Is(err, wal.ErrFull) {
+			return err
+		}
+		// Delivery can only make room for what has been committed.
+		if err := p.commit(); err != nil {
 			return err
 		}
 		p.log.Warn("local queue is full, waiting")
@@ -169,20 +213,55 @@ func (p *Pipeline) acceptOnce(line []byte, pos tail.Position) error {
 	if err != nil {
 		p.stats.Invalid.Add(1)
 		p.log.Warn("invalid record", "reason", err.Error())
-		return p.quarantine(err.Error(), line)
+		if err := p.quarantine(err.Error(), line); err != nil {
+			return err
+		}
+		p.commitMu.Lock()
+		p.commitPos, p.dirty = pos, true
+		p.commitMu.Unlock()
+		return nil
 	}
 	stored, err := p.queue.Append(rec.Account, rec.Body)
 	if err != nil {
-		return err
-	}
-	if err := p.store.Save(pos); err != nil {
 		return err
 	}
 	p.stats.Read.Add(1)
 	p.stats.Offset.Store(pos.Offset)
 	p.stats.Buffered.Add(1)
 	p.stats.BufferedB.Store(p.queue.Used())
-	return p.enqueue(context.Background(), stored)
+	p.commitMu.Lock()
+	p.uncommit = append(p.uncommit, stored)
+	p.commitPos, p.dirty = pos, true
+	full := len(p.uncommit) >= commitRecords
+	p.commitMu.Unlock()
+	if full {
+		return p.commit()
+	}
+	return nil
+}
+
+// commit makes what has been accepted durable, moves the checkpoint, and queues it for delivery.
+func (p *Pipeline) commit() error {
+	p.commitMu.Lock()
+	defer p.commitMu.Unlock()
+	if !p.dirty {
+		return nil
+	}
+	if err := p.queue.Sync(); err != nil {
+		return err
+	}
+	if err := p.store.Save(p.commitPos); err != nil {
+		return err
+	}
+	p.dirty = false
+	records := p.uncommit
+	p.uncommit = nil
+	for _, rec := range records {
+		if err := p.enqueue(context.Background(), rec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Reject quarantines a partial line left at rotation.
@@ -192,7 +271,10 @@ func (p *Pipeline) Reject(line []byte, pos tail.Position) error {
 	if err := p.quarantine("incomplete line", line); err != nil {
 		return err
 	}
-	return p.store.Save(pos)
+	p.commitMu.Lock()
+	p.commitPos, p.dirty = pos, true
+	p.commitMu.Unlock()
+	return p.commit()
 }
 
 func (p *Pipeline) enqueue(ctx context.Context, rec wal.Record) error {
@@ -232,10 +314,12 @@ func (p *Pipeline) deliver(ctx context.Context, job batch.Batch) {
 }
 
 func (p *Pipeline) ack(job batch.Batch) {
+	positions := make([]wal.Pos, len(job.Bodies))
 	for i := range job.Bodies {
-		if err := p.queue.MarkDelivered(wal.Pos{Seg: job.Seg[i], Off: job.Off[i]}, job.Frame[i]); err != nil {
-			p.log.Error("ack", "err", err.Error())
-		}
+		positions[i] = wal.Pos{Seg: job.Seg[i], Off: job.Off[i]}
+	}
+	if err := p.queue.MarkDeliveredBatch(positions, job.Frame); err != nil {
+		p.log.Error("ack", "err", err.Error())
 	}
 }
 
@@ -313,15 +397,4 @@ func syncFile(path string) error {
 	}
 	defer f.Close()
 	return f.Sync()
-}
-
-// ReadCheckpoint is used by tests.
-func ReadCheckpoint(path string) (tail.Position, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return tail.Position{}, err
-	}
-	var pos tail.Position
-	err = json.Unmarshal(b, &pos)
-	return pos, err
 }

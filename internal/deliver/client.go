@@ -10,7 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,7 +33,6 @@ type Client struct {
 	streamFields string
 	auth         map[string]string
 	http         *http.Client
-	rng          *rand.Rand
 	// OnRetry is called before each attempt after the first.
 	OnRetry func()
 }
@@ -93,7 +92,6 @@ func New(opt Options) (*Client, error) {
 		streamFields: strings.Join(opt.StreamFields, ","),
 		auth:         opt.AuthHeaders,
 		http:         &http.Client{Transport: transport},
-		rng:          rand.New(rand.NewSource(time.Now().UnixNano())),
 	}, nil
 }
 
@@ -122,7 +120,7 @@ func (c *Client) Send(ctx context.Context, account uint32, records [][]byte) err
 		if c.OnRetry != nil {
 			c.OnRetry()
 		}
-		wait = backoff(c.rng, attempt)
+		wait = backoff(attempt)
 	}
 }
 
@@ -191,7 +189,7 @@ func (c *Client) post(ctx context.Context, account uint32, records [][]byte) err
 	return fmt.Errorf("victorialogs status %d", res.StatusCode)
 }
 
-func backoff(rng *rand.Rand, attempt int) time.Duration {
+func backoff(attempt int) time.Duration {
 	if attempt > 6 {
 		attempt = 6
 	}
@@ -199,7 +197,7 @@ func backoff(rng *rand.Rand, attempt int) time.Duration {
 	if base > 30*time.Second {
 		base = 30 * time.Second
 	}
-	jitter := time.Duration(rng.Int63n(int64(base/2 + 1)))
+	jitter := time.Duration(rand.Int64N(int64(base/2 + 1)))
 	return base/2 + jitter
 }
 
