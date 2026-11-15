@@ -13,13 +13,13 @@ import (
 	"sync"
 	"time"
 
-	"angelcloud/log-ingest/internal/batch"
-	"angelcloud/log-ingest/internal/config"
-	"angelcloud/log-ingest/internal/deliver"
-	"angelcloud/log-ingest/internal/metrics"
-	"angelcloud/log-ingest/internal/parse"
-	"angelcloud/log-ingest/internal/tail"
-	"angelcloud/log-ingest/internal/wal"
+	"angelcloud/kproxy-logs-ingest/internal/batch"
+	"angelcloud/kproxy-logs-ingest/internal/config"
+	"angelcloud/kproxy-logs-ingest/internal/deliver"
+	"angelcloud/kproxy-logs-ingest/internal/metrics"
+	"angelcloud/kproxy-logs-ingest/internal/parse"
+	"angelcloud/kproxy-logs-ingest/internal/tail"
+	"angelcloud/kproxy-logs-ingest/internal/wal"
 )
 
 // commitEvery and commitRecords bound how long and how many records wait for a group commit.

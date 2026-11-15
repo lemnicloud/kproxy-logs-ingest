@@ -9,8 +9,8 @@ import (
 
 func TestLoadDefaultsAndRejectUnknown(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "caddy-vlogs.yaml")
-	body := []byte("source:\n  path: /tmp/caddy-access.log\nvictorialogs:\n  url: http://127.0.0.1:9428\nstorage:\n  path: " + filepath.Join(dir, "data") + "\n")
+	path := filepath.Join(dir, "kproxy-logs-ingest.yaml")
+	body := []byte("source:\n  path: /tmp/kproxy-access.log\nvictorialogs:\n  url: http://127.0.0.1:9428\nstorage:\n  path: " + filepath.Join(dir, "data") + "\n")
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-module angelcloud/log-ingest
+module angelcloud/kproxy-logs-ingest
 
 go 1.27.3
 

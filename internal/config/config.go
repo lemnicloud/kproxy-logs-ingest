@@ -2,6 +2,7 @@
 package config
 
 import (
+	"angelcloud/kproxy-logs-ingest/internal/activity"
 	"fmt"
 	"io"
 	"os"
@@ -14,15 +15,16 @@ import (
 // Config is the collector's settings. Zero values are replaced by defaults
 // after the file is decoded, then the result is validated.
 type Config struct {
-	Source       Source       `yaml:"source"`
-	VictoriaLogs VictoriaLogs `yaml:"victorialogs"`
-	Batch        Batch        `yaml:"batch"`
-	Storage      Storage      `yaml:"storage"`
-	Logging      Logging      `yaml:"logging"`
-	Metrics      Metrics      `yaml:"metrics"`
+	Activity     activity.Config `yaml:"activity"`
+	Source       Source          `yaml:"source"`
+	VictoriaLogs VictoriaLogs    `yaml:"victorialogs"`
+	Batch        Batch           `yaml:"batch"`
+	Storage      Storage         `yaml:"storage"`
+	Logging      Logging         `yaml:"logging"`
+	Metrics      Metrics         `yaml:"metrics"`
 }
 
-// Source is the Caddy access log to follow.
+// Source is the kproxy access log to follow.
 type Source struct {
 	Path         string        `yaml:"path"`
 	StartAt      string        `yaml:"start_at"`

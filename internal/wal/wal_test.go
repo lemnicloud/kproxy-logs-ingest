@@ -1,11 +1,41 @@
 package wal
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestSmallQueueRecoversAfterDelivery(t *testing.T) {
+	dir := t.TempDir()
+	log, err := Open(dir, 8192)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	first, err := log.Append(0, bytes.Repeat([]byte("a"), 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = log.Append(0, bytes.Repeat([]byte("b"), 4096)); !errors.Is(err, ErrFull) {
+		t.Fatal("full queue accepted record", err)
+	}
+	if err = log.MarkDelivered(first.Pos, first.Frame); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = log.Append(0, bytes.Repeat([]byte("b"), 4096)); err != nil {
+		t.Fatal("delivered queue did not recover", err)
+	}
+	if err = log.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := log.Replay()
+	if err != nil || len(rows) != 1 || rows[0].Body[0] != 'b' {
+		t.Fatal("queue lost pending record", err)
+	}
+}
 
 func TestAppendReplayAck(t *testing.T) {
 	dir := t.TempDir()

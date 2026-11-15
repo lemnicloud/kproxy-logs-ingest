@@ -9,12 +9,13 @@ import (
 	"os/signal"
 	"syscall"
 
-	"angelcloud/log-ingest/internal/config"
-	"angelcloud/log-ingest/internal/pipeline"
+	"angelcloud/kproxy-logs-ingest/internal/activity"
+	"angelcloud/kproxy-logs-ingest/internal/config"
+	"angelcloud/kproxy-logs-ingest/internal/pipeline"
 )
 
 func main() {
-	path := flag.String("config", "/usr/local/etc/caddy-vlogs.yaml", "configuration file")
+	path := flag.String("config", "/usr/local/etc/kproxy-logs-ingest.yaml", "configuration file")
 	level := flag.String("log-level", "", "overrides logging.level")
 	flag.Parse()
 	if flag.NArg() != 0 {
@@ -41,10 +42,33 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	var activityErr chan error
+	if cfg.Activity.Enabled {
+		service, err := activity.Open(cfg.Activity, cfg.Storage.Path)
+		if err != nil {
+			logger.Error("activity startup failed")
+			os.Exit(1)
+		}
+		defer service.Close()
+		activityErr = make(chan error, 1)
+		go func() {
+			err := service.Run(ctx)
+			activityErr <- err
+			if err != nil {
+				stop()
+			}
+		}()
+	}
 	logger.Info("collector started", "source", cfg.Source.Path, "store", cfg.Storage.Path)
 	if err := p.Run(ctx); err != nil {
 		logger.Error("stopped", "err", err)
 		os.Exit(1)
+	}
+	if activityErr != nil {
+		if err := <-activityErr; err != nil {
+			logger.Error("activity service stopped")
+			os.Exit(1)
+		}
 	}
 	logger.Info("collector stopped")
 }

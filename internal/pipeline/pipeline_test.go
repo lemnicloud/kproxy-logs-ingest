@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"angelcloud/log-ingest/internal/config"
+	"angelcloud/kproxy-logs-ingest/internal/config"
 )
 
 func TestEndToEndTenants(t *testing.T) {
@@ -142,7 +142,7 @@ func TestUnavailableIsRetried(t *testing.T) {
 }
 
 func testConfig(dir, logPath, rawURL string) config.Config {
-	path := filepath.Join(dir, "caddy-vlogs.yaml")
+	path := filepath.Join(dir, "kproxy-logs-ingest.yaml")
 	body := "source:\n  path: " + logPath + "\n  start_at: beginning\n  poll_interval: 15ms\nvictorialogs:\n  url: " + rawURL + "\n  compression: none\n  timeout: 1s\nstorage:\n  path: " + filepath.Join(dir, "data") + "\nbatch:\n  flush_interval: 20ms\n  workers: 2\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		panic(err)

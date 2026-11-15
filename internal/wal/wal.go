@@ -79,6 +79,9 @@ func Open(dir string, max int64) (*Log, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	if err := syncDirectory(filepath.Dir(dir)); err != nil {
+		return nil, err
+	}
 	state, err := readAck(filepath.Join(dir, "ack.json"))
 	if err != nil {
 		return nil, err
@@ -155,6 +158,16 @@ func (l *Log) Append(account uint32, body []byte) (Record, error) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Small queues can fill before the normal segment rotation threshold.
+	// Reclaim an entirely delivered active segment so admission can recover.
+	if l.used+int64(frame) > l.max && l.active.size > 0 && l.active.ack == l.active.size {
+		if err := l.rotateLocked(); err != nil {
+			return Record{}, err
+		}
+		if err := l.dropSealedLocked(); err != nil {
+			return Record{}, err
+		}
+	}
 	if l.used+int64(frame) > l.max {
 		return Record{}, ErrFull
 	}
@@ -256,10 +269,24 @@ func (l *Log) rotateLocked() error {
 	if err != nil {
 		return err
 	}
+	// Persist the new filename before Sync can acknowledge its contents.
+	if err := syncDirectory(l.dir); err != nil {
+		f.Close()
+		return err
+	}
 	seg := &segment{id: next, done: map[int64]int{}, file: f}
 	l.segs[next] = seg
 	l.active = seg
 	return nil
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func writeFrame(f *os.File, off int64, payload []byte) error {

@@ -1,0 +1,210 @@
+- hosts: localhost
+  connection: local
+  become: true
+  vars:
+    kli_root: /data/srv/apps/kproxy-logs-ingest.service
+    kli_bin: "{{ kli_root }}/bin/kproxy-logs-ingest"   # built elsewhere: GOOS=freebsd go build
+    kli_config: "{{ kli_root }}/conf/kproxy-logs-ingest.yaml"
+    kli_data: "{{ kli_root }}/data"
+    kli_log_dir: /data/log/angelcloud
+    kli_access_log: "{{ kli_log_dir }}/kproxy-access.log"
+    # Same host as kproxy. VictoriaLogs listens here unless logs.victorialogs_url says otherwise.
+    kli_victorialogs_url: "http://127.0.0.1:9428"
+    kli_activity_enabled: false
+    kli_activity_socket: /var/run/kproxy-activity.sock
+    kli_backend_url: http://127.0.0.1:3000
+    kli_edge_env: /data/srv/apps/kproxy.service/env
+
+  # Tails kproxy-access.log and posts each line to that record's VictoriaLogs tenant.
+  # Copy the binary to bin/, then run this playbook. The config is rewritten from the
+  # variables above. A new binary or a new config restarts the service.
+  tasks:
+    - name: Check for host settings
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/host.yaml"
+      register: kli_host_settings
+
+    - name: Load host settings
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/host.yaml"
+      when: kli_host_settings.stat.exists
+
+    - name: Check protected edge credentials
+      ansible.builtin.stat:
+        path: "{{ kli_edge_env }}"
+        checksum_algorithm: sha256
+      register: kli_edge_credentials
+      when: kli_activity_enabled | bool
+
+    - name: Require root protected edge credentials
+      ansible.builtin.assert:
+        that:
+          - kli_edge_credentials.stat.exists
+          - kli_edge_credentials.stat.uid == 0
+          - kli_edge_credentials.stat.mode in ['0600', '0400']
+      when: kli_activity_enabled | bool
+
+    - name: Create dirs
+      ansible.builtin.file:
+        state: directory
+        path: "{{ item.path }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ kli_root }}/bin", mode: "0755" }
+        - { path: "{{ kli_root }}/conf", mode: "0755" }
+        - { path: "{{ kli_data }}", mode: "0700" }
+        - { path: "{{ kli_log_dir }}", mode: "0755" }
+
+    - name: Record activity credential environment revision
+      ansible.builtin.copy:
+        dest: "{{ kli_root }}/conf/activity-env.deployed"
+        content: "{{ kli_edge_credentials.stat.checksum }}\n"
+        mode: "0600"
+      when: kli_activity_enabled | bool
+      no_log: true
+      notify: Restart kproxy_logs_ingest
+
+    - name: Check binary
+      ansible.builtin.stat:
+        path: "{{ kli_bin }}"
+        checksum_algorithm: sha256
+      register: kli_bin_stat
+
+    - name: Stop until the binary is in place
+      ansible.builtin.fail:
+        msg: "Copy kproxy-logs-ingest (built for this host: GOOS=freebsd) to {{ kli_bin }}, then run this playbook again."
+      when: not kli_bin_stat.stat.exists
+
+    - name: Make binary executable
+      ansible.builtin.file:
+        path: "{{ kli_bin }}"
+        mode: "0755"
+
+    - name: Record deployed binary
+      ansible.builtin.copy:
+        dest: "{{ kli_bin }}.deployed"
+        content: "{{ kli_bin_stat.stat.checksum }}\n"
+        mode: "0644"
+      notify: Restart kproxy_logs_ingest
+
+    - name: Write config
+      ansible.builtin.copy:
+        dest: "{{ kli_config }}"
+        mode: "0644"
+        content: |
+          source:
+            path: {{ kli_access_log }}
+            start_at: beginning
+            max_line_size: 1MiB
+            poll_interval: 200ms
+          victorialogs:
+            url: {{ kli_victorialogs_url }}
+            project_id: 0
+            timeout: 10s
+            compression: gzip
+            msg_field: msg
+            stream_fields:
+              - service_name
+              - service_id
+              - namespace_id
+              - volume_id
+              - source
+          batch:
+            max_records: 500
+            max_bytes: 256KiB
+            flush_interval: 2s
+            workers: 4
+          storage:
+            path: {{ kli_data }}
+            max_size: 1GiB
+            quarantine_max: 64MiB
+            shutdown_timeout: 10s
+          activity:
+            enabled: {{ kli_activity_enabled | bool | lower }}
+            socket: {{ kli_activity_socket }}
+            backend_url: {{ kli_backend_url }}
+            max_bytes: 67108864
+          logging:
+            level: info
+            format: json
+          metrics:
+            listen: ""
+      notify: Restart kproxy_logs_ingest
+
+    - name: Write protected launcher
+      ansible.builtin.copy:
+        dest: "{{ kli_root }}/run"
+        mode: "0700"
+        content: |
+          #!/bin/sh
+          set -eu
+          {% if kli_activity_enabled | bool %}
+          . "{{ kli_edge_env }}"
+          export KPROXY_EDGE_ID KPROXY_TOKEN
+          {% endif %}
+          exec "{{ kli_bin }}" "$@"
+      notify: Restart kproxy_logs_ingest
+
+    - name: Install rc script
+      ansible.builtin.copy:
+        dest: /usr/local/etc/rc.d/kproxy_logs_ingest
+        mode: "0755"
+        content: |
+          #!/bin/sh
+
+          # PROVIDE: kproxy_logs_ingest
+          # REQUIRE: LOGIN DAEMON NETWORKING kproxy
+          # KEYWORD: shutdown
+
+          # Managed by Ansible.
+          #
+          # Optional rc.conf settings:
+          # kproxy_logs_ingest_bin (path):      ({{ kli_bin }})
+          # kproxy_logs_ingest_config (path):   ({{ kli_config }})
+          # kproxy_logs_ingest_logfile (path):  ({{ kli_log_dir }}/kproxy-logs-ingest.log)
+
+          . /etc/rc.subr
+
+          name=kproxy_logs_ingest
+          rcvar=kproxy_logs_ingest_enable
+          desc="angelcloud edge access log collector"
+
+          load_rc_config $name
+
+          : ${kproxy_logs_ingest_enable:=NO}
+          : ${kproxy_logs_ingest_bin:="{{ kli_bin }}"}
+          : ${kproxy_logs_ingest_config:="{{ kli_config }}"}
+          : ${kproxy_logs_ingest_logfile:="{{ kli_log_dir }}/kproxy-logs-ingest.log"}
+
+          pidfile="/var/run/${name}.pid"
+          procname="/usr/sbin/daemon"
+          command="/usr/sbin/daemon"
+          command_args="-f -r -R 5 -P ${pidfile} -o ${kproxy_logs_ingest_logfile} -- {{ kli_root }}/run -config ${kproxy_logs_ingest_config}"
+
+          required_files="${kproxy_logs_ingest_bin} ${kproxy_logs_ingest_config} {{ kli_root }}/run"
+          start_precmd="kproxy_logs_ingest_precmd"
+
+          kproxy_logs_ingest_precmd()
+          {
+              /usr/bin/install -d -m 700 "{{ kli_data }}"
+          }
+
+          run_rc_command "$1"
+      notify: Restart kproxy_logs_ingest
+
+    # Restart for changed files now, before the start below: otherwise a first run starts the
+    # service and then restarts it at the end, cutting off whatever it began in between.
+    - name: Apply pending restarts
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start kproxy_logs_ingest
+      ansible.builtin.service:
+        state: started
+        name: kproxy_logs_ingest
+        enabled: true
+
+  handlers:
+    - name: Restart kproxy_logs_ingest
+      ansible.builtin.service:
+        name: kproxy_logs_ingest
+        state: restarted

@@ -1,0 +1,41 @@
+#!/bin/sh
+
+# PROVIDE: kproxy_logs_ingest
+# REQUIRE: LOGIN DAEMON NETWORKING kproxy
+# KEYWORD: shutdown
+#
+# Tails the kproxy access log and delivers each line to VictoriaLogs.
+#
+# kproxy_logs_ingest_enable="YES"
+# kproxy_logs_ingest_config="/usr/local/etc/kproxy-logs-ingest.yaml"
+# kproxy_logs_ingest_user="root"
+
+. /etc/rc.subr
+
+name=kproxy_logs_ingest
+rcvar=kproxy_logs_ingest_enable
+load_rc_config $name
+
+: ${kproxy_logs_ingest_enable:="NO"}
+: ${kproxy_logs_ingest_config:="/usr/local/etc/kproxy-logs-ingest.yaml"}
+: ${kproxy_logs_ingest_user:="root"}
+: ${kproxy_logs_ingest_env:=""}
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+procname="/usr/sbin/daemon"
+command_args="-f -r -R 5 -P ${pidfile} -u ${kproxy_logs_ingest_user} -o /data/log/angelcloud/kproxy-logs-ingest.log /usr/local/bin/kproxy-logs-ingest -config ${kproxy_logs_ingest_config}"
+required_files="${kproxy_logs_ingest_config}"
+
+start_precmd="kproxy_logs_ingest_precmd"
+kproxy_logs_ingest_precmd() {
+    if [ -n "$kproxy_logs_ingest_env" ]; then
+        case "$(stat -f '%u:%Lp' "$kproxy_logs_ingest_env")" in
+            0:600|0:400) ;;
+            *) echo "Edge environment must be owned by root with mode 0600 or 0400"; return 1 ;;
+        esac
+        . "$kproxy_logs_ingest_env"
+        export KPROXY_EDGE_ID KPROXY_TOKEN
+    fi
+}
+run_rc_command "$1"

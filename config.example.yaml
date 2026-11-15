@@ -1,6 +1,6 @@
 source:
-  path: /data/log/angelcloud/caddy-access.log
-  start_at: end
+  path: /data/log/angelcloud/kproxy-access.log
+  start_at: beginning
   max_line_size: 1MiB
   poll_interval: 200ms
 
@@ -14,6 +14,7 @@ victorialogs:
     - service_name
     - service_id
     - namespace_id
+    - volume_id
     - source
 
 batch:
@@ -23,7 +24,7 @@ batch:
   workers: 4
 
 storage:
-  path: /var/db/caddy-vlogs
+  path: /var/db/kproxy-logs-ingest
   max_size: 1GiB
   quarantine_max: 64MiB
   shutdown_timeout: 10s
@@ -34,3 +35,12 @@ logging:
 
 metrics:
   listen: ""
+
+# Direct S3 mutations wait for a durable local admission. Credentials come from
+# the root-only kproxy environment, never from this YAML file.
+activity:
+  enabled: false
+  socket: /var/run/kproxy-activity.sock
+  backend_url: http://127.0.0.1:3000
+  token_env: KPROXY_TOKEN
+  max_bytes: 67108864

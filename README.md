@@ -1,6 +1,6 @@
-# caddy-vlogs
+# kproxy-logs-ingest
 
-A single process that tails one Caddy access log and delivers each JSON line to the VictoriaLogs tenant named by that line's `logs_account_id`.
+A single process that tails one kproxy access log and delivers each JSON line to the VictoriaLogs tenant named by that line's `logs_account_id`.
 
 Cell logs are a different path. The runner pushes those itself. This program only reads the edge access log.
 
@@ -20,57 +20,57 @@ Nested fields other than the header maps are copied through as JSON. The top-lev
 ## Layout
 
 ```
-log-ingest/
-  cmd/caddy-vlogs/          the executable
+kproxy-logs-ingest/
+  cmd/kproxy-logs-ingest/          the executable
   internal/                 tail, parse, queue, batch, HTTP
-  deploy/angelcloud-caddy-vlogs.service/   Ansible playbook for /data/srv/apps
-  rc.d/caddy_vlogs          FreeBSD service script for a host without that playbook
+  deploy/kproxy-logs-ingest.service/   Ansible playbook for /data/srv/apps
+  rc.d/kproxy_logs_ingest          FreeBSD service script for a host without that playbook
   config.example.yaml
 ```
 
 ## Build
 
 ```sh
-cd log-ingest
+cd kproxy-logs-ingest
 go test ./...
-GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -o caddy-vlogs ./cmd/caddy-vlogs
+GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -o kproxy-logs-ingest ./cmd/kproxy-logs-ingest
 ```
 
 Use `GOARCH=arm64` for an arm64 host. Linux:
 
 ```sh
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o caddy-vlogs ./cmd/caddy-vlogs
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o kproxy-logs-ingest ./cmd/kproxy-logs-ingest
 ```
 
 The tests run on the build machine. A FreeBSD cross-compile is not a FreeBSD runtime test.
 
 ## Install on FreeBSD
 
-On a host that keeps services under `/data/srv/apps`, use `deploy/angelcloud-caddy-vlogs.service/ansible.yaml`. Copy that file to `/data/srv/apps/angelcloud-caddy-vlogs.service/ansible.yaml`, install the binary as `bin/caddy-vlogs`, and run the playbook there. It writes the config, installs `angelcloud_caddy_vlogs`, and restarts when the binary or the config changes. [deploy.md](../docs/deploy.md) has the steps.
+On a host that keeps services under `/data/srv/apps`, use `deploy/kproxy-logs-ingest.service/ansible.yaml`. Copy that file to `/data/srv/apps/kproxy-logs-ingest.service/ansible.yaml`, install the binary as `bin/kproxy-logs-ingest`, and run the playbook there. It writes the config, installs `kproxy_logs_ingest`, and restarts when the binary or the config changes. [deploy.md](../docs/deploy.md) has the steps.
 
-Without that layout, put the binary at `/usr/local/bin/caddy-vlogs` and the config at `/usr/local/etc/caddy-vlogs.yaml`. Create the queue directory and keep it private:
+Without that layout, put the binary at `/usr/local/bin/kproxy-logs-ingest` and the config at `/usr/local/etc/kproxy-logs-ingest.yaml`. Create the queue directory and keep it private:
 
 ```sh
-install -d -m 0700 /var/db/caddy-vlogs
+install -d -m 0700 /var/db/kproxy-logs-ingest
 ```
 
-The process needs to read `/data/log/angelcloud/caddy-access.log`. Running it as root matches the other angelcloud services. The rc script for this layout is `rc.d/caddy_vlogs`.
+The process needs to read `/data/log/angelcloud/kproxy-access.log`. Running it as root matches the other angelcloud services. The rc script for this layout is `rc.d/kproxy_logs_ingest`.
 
 ```sh
-sysrc caddy_vlogs_enable=YES
-sysrc caddy_vlogs_config=/usr/local/etc/caddy-vlogs.yaml
-service caddy_vlogs start
+sysrc kproxy_logs_ingest_enable=YES
+sysrc kproxy_logs_ingest_config=/usr/local/etc/kproxy-logs-ingest.yaml
+service kproxy_logs_ingest start
 ```
 
 `SIGTERM` and `SIGINT` stop the tail, flush open batches, and wait `shutdown_timeout` (default 10s) for VictoriaLogs. Anything still unacknowledged stays in the queue and is sent on the next start.
 
 ## Install on Linux
 
-The same binary flags and config file. There is no systemd unit. Run `caddy-vlogs -config /path` under whatever supervisor you already use. The file follower uses portable reads and polls. It does not use inotify.
+The same binary flags and config file. There is no systemd unit. Run `kproxy-logs-ingest -config /path` under whatever supervisor you already use. The file follower uses portable reads and polls. It does not use inotify.
 
 ## Configuration
 
-`caddy-vlogs -config <file>` and `-log-level debug|info|warn|error`. An unknown YAML key, or an invalid value, prevents startup.
+`kproxy-logs-ingest -config <file>` and `-log-level debug|info|warn|error`. An unknown YAML key, or an invalid value, prevents startup.
 
 See `config.example.yaml`. Defaults match that file when a key is omitted. `source.path`, `victorialogs.url`, and `storage.path` have no default.
 
@@ -107,7 +107,7 @@ This matches the current VictoriaLogs JSON-line API and the `AccountID` / `Proje
 | copytruncate | The same inode gets smaller, so the offset goes back to 0. Lines already sent can be sent again. |
 | File disappears | The follower waits and opens it again when it returns. |
 
-Caddy on this platform writes with `roll: false`. Rotation, if you add it, is external (newsyslog). Prefer rename-and-create. copytruncate can duplicate lines.
+kproxy appends to stdout redirected by its launcher. Rotation is external and must reopen the writer (a supervised restart) after renaming the file. The collector drains the old descriptor before reading the new file. copytruncate can duplicate lines.
 
 The queue is `fsync`ed once per group of lines, then the checkpoint file is written, `fsync`ed, and renamed. A crash can leave a short frame at the end of a segment. It is truncated. The checkpoint doesn't include lines from an unfinished group, so they are read again from the source, and a line that reached the queue can be sent twice.
 
