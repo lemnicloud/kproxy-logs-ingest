@@ -116,7 +116,7 @@ The queue is `fsync`ed once per group of lines, then the checkpoint file is writ
 - `batch.max_records`, `batch.max_bytes`, and `batch.flush_interval` trade latency for request rate.
 - `batch.workers` is the number of concurrent HTTP requests. One slow tenant occupies one worker.
 - `source.poll_interval` is how often the file is checked. The default is 200ms. There is no kqueue or inotify watcher.
-- `source.max_line_size` is the largest line that will be read. A longer line stops the process so it is not skipped.
+- `source.max_line_size` is the largest line that will be delivered. A longer line is skipped up to its newline, the checkpoint moves past it, and a warning with the count is logged at most once a minute. kproxy keeps its own lines under 256 KiB, so this only happens with another producer.
 - `metrics.listen` (for example `127.0.0.1:9198`) serves a plain text counter page. Leave it empty to disable it.
 
 The collector's own log does not include access-log lines. Those can contain cookies.
@@ -125,5 +125,5 @@ The collector's own log does not include access-log lines. Those can contain coo
 
 - No progress and a log line `local queue is full`: VictoriaLogs is behind, or a tenant is stuck. Check `http_failed` and the process log. Free space by repairing VictoriaLogs. Do not delete the queue directory if you still need those lines.
 - The process exits on startup with `local queue frame is corrupt`: a checksum failed in the middle of a segment. Do not delete it until you have copied it aside.
-- Lines in `quarantine.log`: each object has `reason` and `line`. Fix the producer, or raise `max_line_size` if the process stopped on a long line.
+- Lines in `quarantine.log`: each object has `reason` and `line`. Fix the producer.
 - Access logs missing for one namespace in Grafana: confirm that namespace's `logs_account_id` matches the `AccountID` that was sent. Tenant 0 is stored and is not shown in a namespace org.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -175,4 +176,54 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("timed out")
+}
+
+// K2: a line over MaxLine is skipped, written whole or in parts, and the lines after it
+// are still delivered, with the position past it.
+func TestOversizedLineIsSkipped(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	long := strings.Repeat("x", 300<<10)
+	if err := os.WriteFile(path, []byte("one\n"+long+"\ntwo\n"+long[:200<<10]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := &memStore{}
+	got := &collect{store: store}
+	var skips []int64
+	var mu sync.Mutex
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- (&Follow{Path: path, StartAt: "beginning", MaxLine: 128 << 10, Poll: 15 * time.Millisecond, Store: store, Handler: got, OnSkip: func(n int64) {
+			mu.Lock()
+			skips = append(skips, n)
+			mu.Unlock()
+		}}).Run(ctx)
+	}()
+	waitFor(t, func() bool { return len(got.snapshot()) >= 2 })
+	// Finish the second long line, which was still being written.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(long[200<<10:] + "\nthree\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	waitFor(t, func() bool { return len(got.snapshot()) >= 3 })
+	lines := got.snapshot()
+	if lines[0] != "one" || lines[1] != "two" || lines[2] != "three" {
+		t.Fatalf("lines %q", lines)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(skips) != 2 || skips[0] != int64(len(long)+1) || skips[1] != int64(len(long)+1) {
+		t.Fatalf("skips %v", skips)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("follower stopped: %v", err)
+	default:
+	}
 }

@@ -32,15 +32,18 @@ const (
 
 // Pipeline is the running collector.
 type Pipeline struct {
-	cfg     config.Config
-	log     *slog.Logger
-	stats   *metrics.Stats
-	queue   *wal.Log
-	client  *deliver.Client
-	group   *batch.Grouper
-	store   *fileStore
-	quarant *os.File
-	ctx     context.Context
+	cfg config.Config
+	log *slog.Logger
+	// Lines skipped for being too long since the last warning about them.
+	skippedLines  int
+	skippedLogged time.Time
+	stats         *metrics.Stats
+	queue         *wal.Log
+	client        *deliver.Client
+	group         *batch.Grouper
+	store         *fileStore
+	quarant       *os.File
+	ctx           context.Context
 
 	commitMu  sync.Mutex
 	uncommit  []wal.Record
@@ -153,6 +156,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		Poll:    p.cfg.Source.PollInterval,
 		Store:   p.store,
 		Handler: p,
+		OnSkip:  p.skippedLine,
 	}
 	committerDone := make(chan struct{})
 	committer, stopCommitter := context.WithCancel(context.Background())
@@ -397,4 +401,16 @@ func syncFile(path string) error {
 	}
 	defer f.Close()
 	return f.Sync()
+}
+
+// skippedLine logs lines skipped for being longer than max_line_size, at most once a
+// minute, so a flood of them can't flood the collector's own log. Only the follower calls it.
+func (p *Pipeline) skippedLine(bytes int64) {
+	p.skippedLines++
+	if time.Since(p.skippedLogged) < time.Minute {
+		return
+	}
+	p.log.Warn("skipped log lines longer than max_line_size", "lines", p.skippedLines, "last_bytes", bytes)
+	p.skippedLines = 0
+	p.skippedLogged = time.Now()
 }

@@ -214,6 +214,37 @@ func (l *Log) Replay() ([]Record, error) {
 	return out, nil
 }
 
+// ReplayFrom returns the unacknowledged records at or after from, so a reader that
+// remembers how far it got doesn't read the whole queue again. The zero Pos reads all.
+func (l *Log) ReplayFrom(from Pos) ([]Record, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ids := make([]uint64, 0, len(l.segs))
+	for id := range l.segs {
+		if id >= from.Seg {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var out []Record
+	for _, id := range ids {
+		seg := l.segs[id]
+		start := seg.ack
+		if id == from.Seg && from.Off > start {
+			start = from.Off
+		}
+		if start >= seg.size {
+			continue
+		}
+		recs, err := seg.readFrom(start)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, recs...)
+	}
+	return out, nil
+}
+
 // MarkDelivered records that the frame at pos, of the given size, is stored
 // in VictoriaLogs. The contiguous prefix of each segment is then discarded.
 func (l *Log) MarkDelivered(pos Pos, frame int) error {

@@ -40,10 +40,13 @@ type Handler interface {
 type Follow struct {
 	Path    string
 	StartAt string
+	// A line longer than MaxLine is skipped up to its newline, not handed to Handler.
 	MaxLine int
 	Poll    time.Duration
 	Store   Store
 	Handler Handler
+	// OnSkip, if set, is told the size of each line skipped for being too long.
+	OnSkip func(bytes int64)
 }
 
 // Run blocks until ctx is done or a line cannot be made durable.
@@ -107,15 +110,56 @@ func (f *Follow) followOne(ctx context.Context, pos *Position, have bool) error 
 	}
 	reader := bufio.NewReaderSize(file, 64<<10)
 	var pending []byte
+	// Bytes of an oversized line dropped so far. While it is above zero, the rest of that
+	// line is read and dropped too, and the position moves past it at its newline.
+	var skipped int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		part, err := reader.ReadSlice('\n')
-		pending = append(pending, part...)
-		if len(pending) > f.MaxLine {
-			return errLineTooLong
+		if skipped == 0 && len(pending)+len(part) > f.MaxLine {
+			skipped = int64(len(pending))
+			pending = nil
 		}
+		if skipped > 0 {
+			skipped += int64(len(part))
+			if err == nil {
+				offset += skipped
+				*pos = Position{Dev: dev, Ino: ino, Offset: offset}
+				if f.OnSkip != nil {
+					f.OnSkip(skipped)
+				}
+				skipped = 0
+				continue
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			if !errors.Is(err, io.EOF) {
+				return err
+			}
+			// The long line isn't finished yet. Wait for the rest, or for the file to change.
+			action, err := f.afterEOF(ctx, dev, ino, offset, int(skipped))
+			if err != nil {
+				return err
+			}
+			switch action {
+			case actionReopen:
+				offset += skipped
+				*pos = Position{Dev: dev, Ino: ino, Offset: offset}
+				return nil
+			case actionTruncate:
+				if _, err := file.Seek(0, io.SeekStart); err != nil {
+					return err
+				}
+				reader = bufio.NewReaderSize(file, 64<<10)
+				skipped = 0
+				offset = 0
+			}
+			continue
+		}
+		pending = append(pending, part...)
 		if err == nil {
 			body := pending[:len(pending)-1]
 			next := offset + int64(len(pending))
@@ -188,8 +232,6 @@ func (f *Follow) afterEOF(ctx context.Context, dev, ino uint64, offset int64, pe
 	}
 	return actionWait, nil
 }
-
-var errLineTooLong = errors.New("log line exceeds max_line_size")
 
 func ident(info os.FileInfo) (uint64, uint64) {
 	st, ok := info.Sys().(*syscall.Stat_t)
