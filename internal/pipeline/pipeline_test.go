@@ -64,7 +64,7 @@ func TestEndToEndTenants(t *testing.T) {
 	go func() { done <- p.Run(ctx) }()
 
 	lines := []string{
-		`{"ts":1793772501.9160368,"msg":"handled request","service_name":"angelsteam","service_id":"61ii7f54r7o9boj","namespace_id":"a9fzialanx32akt","logs_account_id":"2"}`,
+		`{"ts":1793772501.9160368,"msg":"handled request","service_name":"web","service_id":"svc000000000001","namespace_id":"nsp000000000001","logs_account_id":"2"}`,
 		`{"ts":1793772502,"msg":"handled request","service_name":"other","service_id":"abc","namespace_id":"ns","logs_account_id":"7"}`,
 		`{"ts":1793772503,"msg":"edge","logs_account_id":"0"}`,
 		`{"ts":1793772503,"msg":"bad","logs_account_id":1}`,
