@@ -1,1 +1,4 @@
 /kproxy-logs-ingest
+/local.mk
+*.test
+.DS_Store

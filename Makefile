@@ -1,11 +1,23 @@
 # make: cross-compile for the FreeBSD host. make deploy: back up, install the
-# binary and this repo's playbook, run the playbook. Steps: docs/deploy.md.
-HOST   ?= edge.lemniskett.moe
+# binary and this repo's playbook, run the playbook. See README.md, Deployment.
+#
+# make deploy needs HOST (the SSH destination) and APP (the service directory on
+# the host). Pass them on the command line or keep them in an untracked local.mk.
+-include local.mk
+
 GOOS   ?= freebsd
 GOARCH ?= amd64
-APP    ?= /data/srv/apps/kproxy-logs-ingest.service
 BIN    := kproxy-logs-ingest
 TMP    := /tmp/kproxy-logs-ingest-deploy
+
+ifneq ($(filter deploy,$(MAKECMDGOALS)),)
+ifeq ($(strip $(HOST)),)
+$(error HOST is not set: run make deploy HOST=<ssh-destination> APP=<service-dir>, or set both in local.mk)
+endif
+ifeq ($(strip $(APP)),)
+$(error APP is not set: run make deploy HOST=<ssh-destination> APP=<service-dir>, or set both in local.mk)
+endif
+endif
 
 .PHONY: all deploy
 
