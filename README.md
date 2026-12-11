@@ -1,96 +1,68 @@
 # kproxy-logs-ingest
 
-A small, single-purpose collector that tails one `kproxy` access log, parses each JSON line, and delivers it to the VictoriaLogs tenant named by that line's `logs_account_id`.
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 
-**angelcloud** is a self-hosted PaaS that runs each service in its own FreeBSD jail. `kproxy` is its edge proxy. This collector is the bridge between the edge's append-only access log and per-namespace observability; it also durably admits direct-S3 mutation events before the edge acknowledges them. It is not a general log shipper, and it does not read cell logs — the runner pushes those itself.
+A small collector that tails the [kproxy](https://github.com/lemnicloud/kproxy) access log and delivers each line to the VictoriaLogs tenant of the namespace it belongs to. It also durably admits direct S3 mutation events for kproxy before the edge acknowledges them.
+
+> **Naming.** It is part of [angelbase](https://angelbase.ai.id). `angelcloud` is the project's internal code name and still appears in paths such as `/data/log/angelcloud`. These names are operational and are not going to change.
+
+## Contents
+
+- [How it fits into angelbase](#how-it-fits-into-angelbase)
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Building](#building)
+- [Configuration](#configuration)
+- [Testing](#testing)
+- [Deployment](#deployment)
+- [Operations](#operations)
+- [Project layout](#project-layout)
+- [Contributing](#contributing)
+- [Security](#security)
+- [License](#license)
+
+## How it fits into angelbase
+
+angelbase is a Heroku- and Fly.io-style platform as a service built on FreeBSD jails. Its components live in separate repositories in the [lemnicloud](https://github.com/lemnicloud) organization:
+
+| Repository | Role |
+|---|---|
+| [kproxy](https://github.com/lemnicloud/kproxy) | Edge proxy; writes the access log and calls the activity socket |
+| **kproxy-logs-ingest** (this repository) | Ships the access log to VictoriaLogs and admits direct S3 activity |
+| [backend](https://github.com/lemnicloud/backend) | Control plane; receives activity events and serves namespace log queries |
+| [runner](https://github.com/lemnicloud/runner) | Per-host agent; ships application logs from service cells itself |
+| [user-docs](https://github.com/lemnicloud/user-docs) | Source of the [user documentation](https://angelbase.ai.id/docs/) |
+
+It is not a general-purpose log shipper and does not read application logs from cells.
+
+## Features
+
+- **One tenant per request.** The VictoriaLogs `AccountID` header is the integer in each line's top-level `logs_account_id`. `ProjectID` comes from the configuration. Tenant `0` is the edge's own traffic (console, unknown hosts), not a fallback for malformed records.
+- **No silent drops.** A line is acknowledged at the source only after it is written to a local write-ahead queue and `fsync`ed, in groups of at most 1,000 lines or 200 ms.
+- **At-least-once delivery.** A timeout after VictoriaLogs stored a batch causes a retry, so a line can appear twice.
+- **Backpressure.** When the queue is full, reading pauses; records are not discarded.
+- **Quarantine.** Records with a missing or non-canonical `logs_account_id`, bad JSON or a bad timestamp go to `quarantine.log`, and the source moves on. If quarantine exceeds its limit, the collector stops.
+- **Crash safety.** A torn frame at the end of the queue is truncated on startup and re-read from the source. A checksum failure in the middle of the queue stops the process rather than losing data.
+- **Rotation aware.** Follows rename-and-create rotation and detects `copytruncate`.
+- **Direct S3 activity admission.** An optional Unix socket that kproxy calls before acknowledging a direct S3 mutation; records are `fsync`ed to a separate queue and delivered to the backend in batches.
+- **Portable.** Polling file follower, no inotify or kqueue; one static binary for FreeBSD or Linux.
+
+## How it works
 
 ```text
 kproxy-access.log ──► tail ──► parse/validate ──► local WAL ──► VictoriaLogs
                                                         │
-kproxy (direct S3) ──► activity socket ──► WAL ─────────┴──► backend activity
+kproxy (direct S3) ──► activity socket ──► WAL ─────────┴──► backend activity API
 ```
 
-## Guarantees
-
-- **One tenant per request.** The `AccountID` header is the integer in the top-level `logs_account_id` string. `ProjectID` comes from the config and defaults to `0`.
-- **Tenant 0 is real.** `"0"` is the edge's own traffic (console, unknown hosts). It is not a fallback for malformed records.
-- **No silent drops.** A line is delivered only after it is written to the local queue and `fsync`ed; the source checkpoint moves only after that. Lines are synced in groups of at most 1,000 lines or 200 ms.
-- **At least once.** A timeout after VictoriaLogs already stored a batch causes a retry, so a line can appear twice.
-- **Backpressure, not loss.** When the queue is full, reading pauses. Records are not discarded.
-- **Quarantine.** A record with a missing, empty, numeric, fractional, or non-canonical `logs_account_id` is not sent. It is appended to `quarantine.log` and the source checkpoint moves past it. If the quarantine file exceeds its limit, the collector stops moving forward.
-- **Crash safety.** A torn frame at the end of the queue is truncated on startup; the source still has that line and it is read again. A checksum failure in the middle of the queue stops the process rather than losing the rest of the segment.
-
-## Build
-
-```sh
-go test ./...
-GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -o kproxy-logs-ingest ./cmd/kproxy-logs-ingest
-```
-
-Use `GOARCH=arm64` for an arm64 host. Linux:
-
-```sh
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o kproxy-logs-ingest ./cmd/kproxy-logs-ingest
-```
-
-The tests run on the build machine. A FreeBSD cross-compile is not a FreeBSD runtime test.
-
-## Run
-
-```sh
-kproxy-logs-ingest -config /usr/local/etc/kproxy-logs-ingest.yaml
-```
-
-Flags:
-
-| Flag | Default | Meaning |
-|---|---|---|
-| `-config` | `/usr/local/etc/kproxy-logs-ingest.yaml` | YAML configuration file |
-| `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
-
-An unknown YAML key, or an invalid value, prevents startup. `SIGTERM` and `SIGINT` stop the tail, flush open batches, and wait `shutdown_timeout` (default 10s) for VictoriaLogs. Anything unacknowledged stays in the queue and is sent on the next start.
-
-## Configure
-
-See [`config.example.yaml`](config.example.yaml). Defaults match that file when a key is omitted. `source.path`, `victorialogs.url` and `storage.path` have no default.
-
-| Section | Key | Meaning |
-|---|---|---|
-| `source` | `path` | Access log to tail, for example `/data/log/angelcloud/kproxy-access.log` |
-| | `start_at` | `end` or `beginning`; applies only when there is no checkpoint, after which the checkpoint wins |
-| | `max_line_size` | Largest line delivered; longer lines are skipped with a rate-limited warning |
-| | `poll_interval` | File check interval, default 200 ms; no inotify/kqueue watcher |
-| `victorialogs` | `url` | Base URL, for example `http://127.0.0.1:9428`; must not contain credentials |
-| | `project_id` | `ProjectID` header, default `0` |
-| | `compression` | `gzip` or `none` |
-| | `auth_headers` | Optional extra request headers |
-| | `ca_file` | Optional PEM CA bundle |
-| | `timeout` | Request timeout |
-| | `msg_field`, `stream_fields` | JSON-line fields sent to VictoriaLogs |
-| `batch` | `max_records`, `max_bytes`, `flush_interval` | Batch size and latency |
-| | `workers` | Concurrent HTTP requests; one slow tenant occupies one worker |
-| `storage` | `path` | Local durable queue directory; keep it private (`0700`) |
-| | `max_size`, `quarantine_max` | Queue and quarantine limits |
-| | `shutdown_timeout` | Grace period on stop |
-| `logging` | `level`, `format` | Collector log, JSON or text |
-| `metrics` | `listen` | Optional plain-text counter page, for example `127.0.0.1:9198` |
-| `activity` | `enabled` | Enable direct-S3 admission (see below) |
-| | `socket` | Unix socket path |
-| | `backend_url` | Backend HTTP origin, no path |
-| | `edge_id`, `token_env` | Edge identity and the environment variable holding its token |
-| | `max_bytes` | Local activity queue limit |
-
-## Record format
-
-Nested fields other than the header maps are copied through as JSON. The top-level `msg` becomes an Apache combined line with the duration appended:
+Each line is a Caddy-shaped JSON access-log record. The collector keeps nested fields as JSON, turns each header map entry into one string (repeated values joined with a newline), adds `_time` from `ts` as RFC 3339 UTC without converting through a float, and replaces the top-level `msg` with an Apache combined line plus the duration:
 
 ```text
 127.0.0.1 - - "GET /path HTTP/1.1" 200 2326 "https://example/" "Mozilla/5.0" 14ms
 ```
 
-`_time` is added from `ts` as RFC3339Nano UTC without turning the timestamp into a float; the original `ts` stays. The host is not included. The path is Caddy's `uri`, including the query string. Missing user, referrer, user agent or response size becomes `-`. Each name in `request.headers` and `resp_headers` is stored as one string; repeated values of the same name are joined with a newline.
-
-## VictoriaLogs request
+Batches go to VictoriaLogs as:
 
 ```http
 POST /insert/jsonline?_time_field=_time&_msg_field=msg&_stream_fields=service_name,service_id,namespace_id,source
@@ -99,96 +71,179 @@ ProjectID: 0
 Content-Type: application/stream+json
 ```
 
-A 2xx response is success. `408`, `429` and `5xx` are retried with jittered exponential backoff capped at 30 seconds. Other 4xx responses are quarantined and acknowledged, so one bad batch cannot block every other tenant.
+A 2xx is success. `408`, `429` and `5xx` are retried with jittered exponential backoff capped at 30 seconds. Other 4xx responses are quarantined and acknowledged, so one bad batch cannot block other tenants.
 
-## Direct-S3 activity admission
+## Requirements
 
-With `activity.enabled`, the collector opens a root-only Unix socket that `kproxy` calls before acknowledging direct-S3 mutations. Each accepted record is appended to a separate WAL and `fsync`ed before the edge replies, then delivered to the backend's namespace activity API in batches. The collector never stores object data.
+- Go 1.27.3 or newer to build.
+- FreeBSD or Linux to run.
+- Read access to the kproxy access log, and a private, writable directory for the queue.
+- A VictoriaLogs instance with multi-tenancy (`AccountID` headers).
+- For activity admission: kproxy's edge credentials in the environment (see [Configuration](#configuration)).
 
-- Requires `KPROXY_EDGE_ID` and a token of at least 32 characters in the variable named by `token_env` (default `KPROXY_TOKEN`). Without protected edge credentials, startup fails.
-- `socket` must be an absolute path; the path must not be a live socket or a non-socket file.
-- `max_bytes` must be at least 8 KiB; delivery is at least once, so the backend must tolerate repeats.
+## Building
 
-## Install on FreeBSD
+```sh
+make                                   # FreeBSD amd64 binary: ./kproxy-logs-ingest
+make GOARCH=arm64                      # FreeBSD arm64
+make GOOS=linux GOARCH=amd64           # Linux
+go build ./cmd/kproxy-logs-ingest      # native build
+```
 
-On a host that keeps services under `/data/srv/apps`, use [`deploy/kproxy-logs-ingest.service/ansible.yaml`](deploy/kproxy-logs-ingest.service/ansible.yaml). Copy it to `/data/srv/apps/kproxy-logs-ingest.service/ansible.yaml`, install the binary as `bin/kproxy-logs-ingest`, and run the playbook there. It writes the config, installs `kproxy_logs_ingest`, and restarts when the binary or config changes. See [`deploy.md`](../docs/deploy.md).
+`make` runs `CGO_ENABLED=0 go build`, so the result is a static binary that can be cross-compiled from any platform.
 
-Without that layout, install the binary at `/usr/local/bin/kproxy-logs-ingest` and the config at `/usr/local/etc/kproxy-logs-ingest.yaml`. Create the queue directory and keep it private:
+## Configuration
+
+```sh
+kproxy-logs-ingest -config /usr/local/etc/kproxy-logs-ingest.yaml
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-config` | `/usr/local/etc/kproxy-logs-ingest.yaml` | YAML configuration file |
+| `-log-level` | from `logging.level` | Overrides `logging.level` (`debug`, `info`, `warn`, `error`) |
+
+Start from [`config.example.yaml`](config.example.yaml). Unknown keys and invalid values prevent startup. Sizes accept integers or strings such as `256KiB`, `1MiB` and `1GiB`; durations use Go syntax such as `200ms` or `10s`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `source.path` | required | Access log to tail, for example `/data/log/angelcloud/kproxy-access.log` |
+| `source.start_at` | `end` | `end` or `beginning`; used only when there is no checkpoint yet |
+| `source.max_line_size` | `1MiB` | Longest line delivered; longer lines are skipped with a rate-limited warning |
+| `source.poll_interval` | `200ms` | How often the file is checked |
+| `victorialogs.url` | required | Base URL, for example `http://127.0.0.1:9428`; must not contain credentials |
+| `victorialogs.project_id` | `0` | `ProjectID` header for every tenant |
+| `victorialogs.timeout` | `10s` | Request timeout |
+| `victorialogs.compression` | `gzip` | `gzip` or `none` |
+| `victorialogs.msg_field` | `msg` | Message field |
+| `victorialogs.stream_fields` | `service_name`, `service_id`, `namespace_id`, `source` | Stream fields |
+| `victorialogs.auth_headers` | none | Extra request headers, for example for authentication |
+| `victorialogs.ca_file` | system pool | PEM CA bundle |
+| `batch.max_records` | `500` | Records per request |
+| `batch.max_bytes` | `256KiB` | Bytes per request |
+| `batch.flush_interval` | `2s` | Longest wait before a partial batch is sent |
+| `batch.workers` | `4` | Concurrent requests (1 to 64); one slow tenant occupies one worker |
+| `storage.path` | required | Queue and checkpoint directory; keep it private (`0700`) |
+| `storage.max_size` | `1GiB` | Queue limit (at least `1MiB`) |
+| `storage.quarantine_max` | `64MiB` | Quarantine file limit |
+| `storage.shutdown_timeout` | `10s` | Grace period for VictoriaLogs on `SIGTERM` or `SIGINT` |
+| `logging.level` | `info` | Collector log level |
+| `logging.format` | `json` | `json` or `text` |
+| `metrics.listen` | off | Plain-text counter page address, for example `127.0.0.1:9198` |
+| `activity.enabled` | `false` | Enable direct S3 activity admission |
+| `activity.socket` | `/var/run/kproxy-activity.sock` | Absolute Unix socket path; must match kproxy's `KPROXY_ACTIVITY_SOCKET` |
+| `activity.backend_url` | required when enabled | Backend HTTP origin, with no path |
+| `activity.edge_id` | `$KPROXY_EDGE_ID` | Edge record ID |
+| `activity.token_env` | `KPROXY_TOKEN` | Environment variable that holds the edge token (at least 32 characters) |
+| `activity.max_bytes` | 64 MiB | Activity queue limit, in bytes (at least 8192) |
+
+Activity credentials come from the environment, never from the YAML file. The rc script can load them from kproxy's root-only environment file (see below). Without them, startup fails when activity is enabled. Delivery to the backend is at least once.
+
+## Testing
+
+```sh
+go vet ./...
+go test ./...
+```
+
+The tests run on the build machine; a FreeBSD cross-compile is not a FreeBSD runtime test.
+
+## Deployment
+
+### FreeBSD with the rc script
+
+Install the binary at `/usr/local/bin/kproxy-logs-ingest`, the configuration at `/usr/local/etc/kproxy-logs-ingest.yaml`, and [`rc.d/kproxy_logs_ingest`](rc.d/kproxy_logs_ingest) in `/usr/local/etc/rc.d/`. Then:
 
 ```sh
 install -d -m 0700 /var/db/kproxy-logs-ingest
-```
-
-The process needs to read the access log (for example `/data/log/angelcloud/kproxy-access.log`). Running it as root matches the other angelcloud services. The standalone rc script is `rc.d/kproxy_logs_ingest`:
-
-```sh
 sysrc kproxy_logs_ingest_enable=YES
 sysrc kproxy_logs_ingest_config=/usr/local/etc/kproxy-logs-ingest.yaml
+sysrc kproxy_logs_ingest_env=/path/to/kproxy/env     # only with activity enabled
 service kproxy_logs_ingest start
 ```
 
-## Install on Linux
+The rc script runs the collector as root under `daemon(8)`, logs to `/data/log/angelcloud/kproxy-logs-ingest.log`, and, when `kproxy_logs_ingest_env` is set, sources that file (which must be root-owned with mode `0600` or `0400`) and exports `KPROXY_EDGE_ID` and `KPROXY_TOKEN`.
 
-The same binary and configuration file. There is no systemd unit; run it under your existing supervisor. The follower uses portable reads and polling, not inotify.
+### FreeBSD with Ansible
 
-## Failure behavior
+[`deploy/kproxy-logs-ingest.service/ansible.yaml`](deploy/kproxy-logs-ingest.service/ansible.yaml) runs locally on the host from a service directory, by default `/data/srv/apps/kproxy-logs-ingest.service`. Put the binary at `bin/kproxy-logs-ingest` in that directory and run the playbook there. It writes the configuration from its variables, installs the rc script, and restarts the service when the binary or configuration changes. Override the variables at the top of the playbook (`kli_root`, `kli_victorialogs_url`, `kli_activity_enabled`, `kli_backend_url`, `kli_edge_env` and others) in a `host.yaml` next to it.
+
+`make deploy` builds the FreeBSD binary, copies it with the playbook to the host over SSH, backs up the installed files under `APP/data/backup-<timestamp>`, installs the new ones, runs the playbook, and prints the service status. It needs `sudo` on the host.
+
+```sh
+make deploy HOST=admin@edge1.example.com APP=/data/srv/apps/kproxy-logs-ingest.service
+```
+
+`HOST` is the SSH destination and `APP` is the service directory on the host; both are required. If `APP` is not the playbook's default, set `kli_root` to the same path in `host.yaml`. To avoid typing them, put them in an untracked `local.mk`, which the Makefile includes:
+
+```make
+HOST ?= admin@edge1.example.com
+APP  ?= /data/srv/apps/kproxy-logs-ingest.service
+```
+
+`make -n deploy` prints the commands without running them.
+
+### Linux
+
+Use the same binary and configuration under your own supervisor. There is no systemd unit.
+
+### Log rotation
+
+kproxy appends to a file its launcher redirects stdout to. Rotate by renaming the file and restarting kproxy so it reopens the log; the collector reads the old file to the end before starting on the new one. `copytruncate` works but can repeat lines that were already sent.
+
+## Operations
+
+### Failure behaviour
 
 | Event | What happens |
 |---|---|
-| Bad JSON, bad account, bad timestamp | One quarantine line; the source moves on |
-| Quarantine over `quarantine_max` | The collector returns an error and stops; the checkpoint stays put |
+| Bad JSON, account or timestamp | One quarantine line; the source moves on |
+| Quarantine over `quarantine_max` | The collector stops with an error; the checkpoint stays put |
 | Queue over `max_size` | Reading pauses; nothing is dropped |
-| VictoriaLogs down, or HTTP 429/5xx | The batch stays queued and is retried; other workers continue |
-| HTTP 4xx other than 408/429 | The batch is quarantined and removed from the queue |
+| VictoriaLogs down, or HTTP 408, 429 or 5xx | The batch stays queued and is retried; other workers continue |
+| Other HTTP 4xx | The batch is quarantined and removed from the queue |
 | Process killed | The next start replays unacknowledged frames, then continues from the checkpoint |
-| Rename/create rotation | The old descriptor is read to EOF, then the new file from the start |
-| `copytruncate` | The same inode gets smaller, so the offset resets to 0; already-sent lines can repeat |
-| File disappears | The follower waits and opens it again when it returns |
+| Rename-and-create rotation | The old file is read to the end, then the new file from the start |
+| `copytruncate` | The offset resets to 0; already-sent lines can repeat |
+| File disappears | The follower waits and reopens it when it returns |
 
-`kproxy` appends to stdout redirected by its launcher. Rotation is external and must reopen the writer (a supervised restart) after renaming the file. The collector drains the old descriptor before reading the new one.
+### Metrics
 
-## Tuning
+`metrics.listen` serves a plain-text counter page with `records_read`, `records_delivered`, `records_invalid`, `retries`, `http_failed`, `buffered_records`, `buffered_bytes`, `source_offset` and delivery latency. The collector's own log never includes access-log lines, because they can contain sensitive headers.
 
-- `batch.max_records`, `max_bytes`, `flush_interval` trade latency for request rate.
-- `batch.workers` is the concurrency limit per VictoriaLogs endpoint.
-- `source.poll_interval` controls how often the file is checked; the default is 200 ms.
-- `source.max_line_size` protects the parser. `kproxy` keeps its lines under 256 KiB, so a longer line means another producer.
-- `metrics.listen` serves a plain-text counter page (`records_read`, `records_delivered`, `records_invalid`, `retries`, `http_failed`, `buffered_records`, `buffered_bytes`, `source_offset`, delivery latency); leave it empty to disable.
+### Troubleshooting
 
-The collector's own log does not include access-log lines, because those can contain cookies.
+- **No progress and `local queue is full`:** VictoriaLogs is behind or one tenant is stuck. Check `http_failed` and the process log. Do not delete the queue directory if you still need those lines.
+- **Startup fails with `local queue frame is corrupt`:** a checksum failed mid-segment. Copy the queue aside before deleting anything.
+- **Lines in `quarantine.log`:** each entry has a `reason` and the `line`. Fix the producer; quarantined lines are not retried.
+- **No logs for one namespace:** check that its `logs_account_id` matches the `AccountID` that was sent.
+- **Activity admission fails:** check that the socket is root-owned, the edge ID matches, and the token variable holds at least 32 characters.
 
-## Troubleshooting
-
-- **No progress, with `local queue is full`:** VictoriaLogs is behind or one tenant is stuck. Check `http_failed` and the process log. Do not delete the queue directory if you still need those lines.
-- **Startup exits with `local queue frame is corrupt`:** a checksum failed mid-segment. Copy the queue aside before deleting anything.
-- **Lines in `quarantine.log`:** each object has `reason` and `line`. Fix the producer; the source line is not retried.
-- **No logs for one namespace in Grafana:** check that the namespace's `logs_account_id` matches the `AccountID` that was sent. Tenant 0 is stored but is not shown in a namespace org.
-- **Activity admission fails:** check that the socket is root-owned, the edge identity matches, and the token variable has at least 32 characters.
-
-## Layout
+## Project layout
 
 ```text
-cmd/kproxy-logs-ingest/          executable
-internal/tail/                   file follower and checkpointing
-internal/parse/                  JSON validation and log line shaping
-internal/wal/                    durable queue
+cmd/kproxy-logs-ingest/          entry point
+internal/config/                 YAML loading, defaults and validation
+internal/tail/                   file follower and checkpoints
+internal/parse/                  JSON validation and record shaping
+internal/wal/                    durable local queue
 internal/batch/                  batching and flush policy
 internal/deliver/                VictoriaLogs HTTP delivery
-internal/activity/               direct-S3 admission socket
+internal/pipeline/               wiring from source to delivery
+internal/activity/               direct S3 admission socket and backend delivery
 internal/metrics/                counter page
-deploy/                          Ansible playbook for the /data/srv/apps layout
-rc.d/                            FreeBSD service script
-config.example.yaml              complete example configuration
+deploy/                          Ansible playbook
+rc.d/                            FreeBSD rc script
+config.example.yaml              example configuration
 ```
 
-## Related repositories
+## Contributing
 
-| Repository | Role |
-|---|---|
-| `kproxy` | Produces the access log and calls the activity socket |
-| `backend` | Receives activity events and serves namespace log queries |
-| `runner` | Ships cell application logs separately |
-| `docs` | [`log-ingest.md`](../docs/log-ingest.md), [`s3.md`](../docs/s3.md) |
+Issues and pull requests are welcome. Keep changes focused, and run `gofmt`, `go vet ./...` and `go test ./...` before submitting. Commit messages use a short imperative title and a plain body.
+
+## Security
+
+Please report vulnerabilities privately. See [SECURITY.md](SECURITY.md).
 
 ## License
 
