@@ -91,7 +91,9 @@ func New(opt Options) (*Client, error) {
 		msgField:     opt.MsgField,
 		streamFields: strings.Join(opt.StreamFields, ","),
 		auth:         opt.AuthHeaders,
-		http:         &http.Client{Transport: transport},
+		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 	}, nil
 }
 
@@ -100,6 +102,13 @@ func New(opt Options) (*Client, error) {
 // ctx is cancelled. A timeout after the server has accepted the body can
 // duplicate records on the retry. That is at-least-once delivery.
 func (c *Client) Send(ctx context.Context, account uint32, records [][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	payload, err := c.encode(records)
+	if err != nil {
+		return err
+	}
 	var wait time.Duration
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
@@ -107,7 +116,7 @@ func (c *Client) Send(ctx context.Context, account uint32, records [][]byte) err
 				return err
 			}
 		}
-		err := c.post(ctx, account, records)
+		err := c.post(ctx, account, payload)
 		if err == nil {
 			return nil
 		}
@@ -124,31 +133,41 @@ func (c *Client) Send(ctx context.Context, account uint32, records [][]byte) err
 	}
 }
 
-func (c *Client) post(ctx context.Context, account uint32, records [][]byte) error {
-	var raw bytes.Buffer
-	for i, rec := range records {
-		raw.Write(rec)
-		if i < len(records)-1 || !bytes.HasSuffix(rec, []byte("\n")) {
-			raw.WriteByte('\n')
-		}
-	}
-	payload := raw.Bytes()
-	var body io.Reader
-	encoding := ""
+// Encode once per batch. Retries get independent readers over the same bytes.
+func (c *Client) encode(records [][]byte) ([]byte, error) {
+	var buf bytes.Buffer
+	var dst io.Writer = &buf
+	var zipped *gzip.Writer
 	if c.gzip {
-		var zipped bytes.Buffer
-		w := gzip.NewWriter(&zipped)
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
-		if err := w.Close(); err != nil {
-			return err
-		}
-		body = &zipped
-		encoding = "gzip"
+		zipped = gzip.NewWriter(&buf)
+		dst = zipped
 	} else {
-		body = bytes.NewReader(payload)
+		size := 0
+		for _, rec := range records {
+			size += len(rec) + 1
+		}
+		buf.Grow(size)
 	}
+	newline := []byte{'\n'}
+	for _, rec := range records {
+		if _, err := dst.Write(rec); err != nil {
+			return nil, err
+		}
+		if !bytes.HasSuffix(rec, newline) {
+			if _, err := dst.Write(newline); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if zipped != nil {
+		if err := zipped.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return buf.Bytes(), nil
+}
+
+func (c *Client) post(ctx context.Context, account uint32, payload []byte) error {
 	endpoint := *c.base
 	endpoint.Path = strings.TrimRight(c.base.Path, "/") + "/insert/jsonline"
 	q := endpoint.Query()
@@ -158,15 +177,15 @@ func (c *Client) post(ctx context.Context, account uint32, records [][]byte) err
 	endpoint.RawQuery = q.Encode()
 	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint.String(), body)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint.String(), bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/stream+json")
 	req.Header.Set("AccountID", strconv.FormatUint(uint64(account), 10))
 	req.Header.Set("ProjectID", strconv.FormatUint(uint64(c.project), 10))
-	if encoding != "" {
-		req.Header.Set("Content-Encoding", encoding)
+	if c.gzip {
+		req.Header.Set("Content-Encoding", "gzip")
 	}
 	for k, v := range c.auth {
 		req.Header.Set(k, v)
@@ -176,7 +195,7 @@ func (c *Client) post(ctx context.Context, account uint32, records [][]byte) err
 		return err
 	}
 	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, res.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		return nil
 	}

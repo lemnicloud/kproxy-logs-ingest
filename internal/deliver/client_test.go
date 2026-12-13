@@ -155,3 +155,25 @@ func BenchmarkSend(b *testing.B) {
 		}
 	}
 }
+
+func TestBatchRedirectAndNewlines(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/insert/jsonline" {
+			t.Error("followed log redirect")
+			return
+		}
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	c, err := New(Options{URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := c.encode([][]byte{[]byte("{}\n"), []byte("{}")})
+	if err != nil || string(payload) != "{}\n{}\n" {
+		t.Fatalf("encode: %q %v", payload, err)
+	}
+	if err := c.post(t.Context(), 1, payload); err == nil {
+		t.Fatal("redirect acknowledged as delivery")
+	}
+}
